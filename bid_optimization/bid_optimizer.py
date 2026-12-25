@@ -24,6 +24,7 @@ class BidOptimizer:
                     won_auctions.append(auction)
                 del self.on_going_auctions[auction_id]
                 del self.utilities[auction_id]
+                self.participating_auctions.pop(auction_id, None)
                 continue
         return won_auctions
 
@@ -32,8 +33,8 @@ class BidOptimizer:
         for auction_id, auction in self.on_going_auctions.items():
             if recompute_utilities:
                 self.utilities[auction_id] = self.utility_function(auction)
-            # reject negative utilities
-            if self.utilities[auction_id] <= 0:
+            # reject negative utilities or zero pay multiplier
+            if self.utilities[auction_id] <= 0 or auction.get_pay_multiplier() == 0:
                 continue
             # ignore already participating auctions
             if auction_id in self.participating_auctions:
@@ -41,6 +42,7 @@ class BidOptimizer:
             # find the highest utility auctions
             if best_auctions[0] is None or self.utilities[
                     auction_id] > self.utilities[best_auctions[0]]:
+                best_auctions[1] = best_auctions[0]
                 best_auctions[0] = auction_id
             elif best_auctions[1] is None or self.utilities[
                     auction_id] > self.utilities[best_auctions[1]]:
@@ -55,7 +57,7 @@ class BidOptimizer:
             if best_auctions[1] is not None:
                 bid_price += self.utilities[best_auctions[1]]
             # scale bid to expected deposit range
-            bid_price //= best_auction.pay_multiplier
+            bid_price //= best_auction.get_pay_multiplier()
             bid_price = min(bid_price,
                             (best_auction.get_current_bid() * 99 // 100) - 1)
             bid_price = max(bid_price,

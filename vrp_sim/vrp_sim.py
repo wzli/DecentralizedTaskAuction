@@ -53,7 +53,7 @@ class TaskAuction:
             self.current_bid = self.balance // (self.pay_multiplier + 1)
         else:
             assert (self.accepting_bids())
-        self.deadline += extension
+        self.deadline = max(self.deadline, get_time()) + extension
         return self.deadline
 
     def bid(self, caller, deposit):
@@ -70,6 +70,7 @@ class TaskAuction:
 
     def confirm(self, caller, value):
         assert (not self.accepting_bids())
+        assert (self.balance > 0)
         assert (caller == self.client or caller == self.contractor
                 or caller == self.jury)
         self.contractor.balance += self.get_current_pay()
@@ -82,11 +83,14 @@ class TaskAuction:
     def get_contractor(self):
         return self.contractor
 
+    def get_pay_multiplier(self):
+        return self.pay_multiplier
+
     def get_current_pay(self):
         return self.current_bid * self.pay_multiplier
 
     def get_current_bid(self):
-        return self.current_bid * self.pay_multiplier
+        return self.current_bid
 
 
 class Agent:
@@ -137,7 +141,7 @@ class Agent:
         self.won_auctions += self.bid_optimizer.check_auction_results()
         # update itineray if outbid
         for auction in list(self.next_itinerary):
-            if auction.description not in self.bid_optimizer.participating_auctions:  # and auction not in self.won_auctions:
+            if auction.description not in self.bid_optimizer.participating_auctions and auction not in self.won_auctions:
                 self.load -= self.items[auction.description].size**2
                 self.next_itinerary.remove(auction)
         # pick up items once all actions are confirmed
