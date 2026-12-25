@@ -16,7 +16,7 @@ code = ContractCode.create_from_contract_files(metadata_file='metadata.json',
                                                wasm_file='task_auction.wasm',
                                                substrate=substrate)
 receipt = code.upload_wasm(keypair)
-if receipt.is_succes:
+if receipt.is_success:
     print('* Contract WASM Uploaded')
     for event in receipt.triggered_events:
         print(f'* {event.value}')
@@ -27,9 +27,9 @@ contract = code.deploy(keypair=keypair,
                        gas_limit=1000000000000,
                        constructor="new",
                        args={
-                           'description': 1,
+                           'description': "test task",
                            "pay_multiplier": 1,
-                           "jury": 1,
+                           "jury": Keypair.create_from_uri('//Bob').ss58_address,
                            "duration": 30,
                            "extension": 5
                        })

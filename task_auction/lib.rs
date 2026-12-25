@@ -71,11 +71,11 @@ mod task_auction {
             Self {
                 description,
                 pay_multiplier,
-                current_bid: Self::env().balance() / Balance::from(pay_multiplier + 1),
+                current_bid: Self::env().balance() / (Balance::from(pay_multiplier) + 1),
                 contractor: Self::env().account_id(),
                 client: Self::env().caller(),
                 jury,
-                deadline: Self::env().block_timestamp() + duration,
+                deadline: Self::env().block_timestamp().saturating_add(duration),
                 extension,
                 contractor_confirm: None,
                 client_confirm: None,
@@ -88,11 +88,11 @@ mod task_auction {
             assert!(self.accepting_bids() || self.contractor == Self::env().account_id());
             // add funds on extend call
             if self.contractor == Self::env().account_id() {
-                self.current_bid = Self::env().balance() / Balance::from(self.pay_multiplier + 1);
+                self.current_bid = Self::env().balance() / (Balance::from(self.pay_multiplier) + 1);
             } else {
                 assert!(self.accepting_bids());
             }
-            self.deadline += extension;
+            self.deadline = self.deadline.saturating_add(extension);
             Self::env().emit_event(Extend {
                 deadline: self.deadline,
             });
@@ -104,15 +104,27 @@ mod task_auction {
             // only allow bids before deadline
             assert!(self.accepting_bids());
             // bid must be within %50 - %99 of previous bid
-            assert!(Self::env().transferred_balance() * 2 > self.current_bid);
-            assert!(Self::env().transferred_balance() * 100 < self.current_bid * 99);
+            let bid = Self::env().transferred_balance();
+            assert!(
+                bid.checked_mul(2).map_or(false, |b| b > self.current_bid),
+                "bid must be more than 50% of current bid"
+            );
+            assert!(
+                match (bid.checked_mul(100), self.current_bid.checked_mul(99)) {
+                    (Some(a), Some(b)) => a < b,
+                    _ => false,
+                },
+                "bid must be less than 99% of current bid"
+            );
             // disallow bids from jury or previous bidder (to discourage spam)
             let caller = Self::env().caller();
             assert_ne!(caller, self.jury);
             assert_ne!(caller, self.contractor);
             // refund previous bidder and update current bid
-            Self::transfer_or_terminate(self.current_bid, self.contractor);
-            self.update_bid(Self::env().transferred_balance(), caller);
+            if self.contractor != Self::env().account_id() {
+                Self::transfer(self.current_bid, self.contractor);
+            }
+            self.update_bid(bid, caller);
         }
 
         #[ink(message)]
@@ -122,22 +134,24 @@ mod task_auction {
                 // contractor cancelled
                 if self.accepting_bids() {
                     // refund contractor if pre deadline
-                    Self::transfer_or_terminate(self.current_bid, self.contractor);
+                    Self::transfer(self.current_bid, self.contractor);
                 }
                 // reset bid
                 self.update_bid(
-                    Self::env().balance() / Balance::from(self.pay_multiplier + 1),
+                    Self::env().balance() / (Balance::from(self.pay_multiplier) + 1),
                     Self::env().account_id(),
                 );
             } else if Self::env().caller() == self.client {
                 // client cancelled, refund contractor and terminate auction
-                let refund = if self.accepting_bids() {
-                    self.current_bid
-                } else {
-                    // full payment if past deadline
-                    self.current_bid * (Balance::from(self.pay_multiplier) + 1)
-                };
-                Self::transfer_or_terminate(refund, self.contractor);
+                if self.contractor != Self::env().account_id() {
+                    let refund = if self.accepting_bids() {
+                        self.current_bid
+                    } else {
+                        // full payment if past deadline
+                        self.current_bid * (Balance::from(self.pay_multiplier) + 1)
+                    };
+                    Self::transfer(refund, self.contractor);
+                }
                 Self::env().terminate_contract(self.client);
             } else {
                 panic!("unrelated caller");
@@ -155,11 +169,11 @@ mod task_auction {
                     || ((source == self.contractor) && !value)
                 {
                     // jury gets paid either way
-                    Self::transfer_or_terminate(self.current_bid, self.jury);
+                    Self::transfer(self.current_bid, self.jury);
                     Self::env().emit_event(Confirm { value, source });
                     if value {
                         // pay contractor if task deemed to be fulfilled
-                        Self::transfer_or_terminate(
+                        Self::transfer(
                             self.current_bid * (Balance::from(self.pay_multiplier) + 1),
                             self.contractor,
                         );
@@ -185,18 +199,21 @@ mod task_auction {
             if self.contractor_confirm == Some(true) {
                 if self.client_confirm == Some(true) {
                     // mutually confirmed, pay contractor and terminate
-                    Self::transfer_or_terminate(
+                    Self::transfer(
                         self.current_bid * (Balance::from(self.pay_multiplier) + 1),
                         self.contractor,
                     );
                     Self::env().terminate_contract(self.client);
-                } else {
+                } else if self.client_confirm == Some(false) {
                     // dispute triggered
                     Self::env().emit_event(Dispute {
                         commission: self.current_bid,
                         jury: self.jury,
                     });
                 }
+            } else if self.contractor_confirm == Some(false) && self.client_confirm == Some(false) {
+                // mutually unfulfilled, refund client and terminate
+                Self::env().terminate_contract(self.client);
             }
         }
 
@@ -275,18 +292,19 @@ mod task_auction {
             self.current_bid = bid;
             self.contractor = contractor;
             self.contractor_confirm = None;
+            self.client_confirm = None;
             Self::env().emit_event(Bid { bid, contractor });
-            let deadline = Self::env().block_timestamp() + self.extension;
+            let deadline = Self::env().block_timestamp().saturating_add(self.extension);
             if deadline > self.deadline {
                 self.deadline = deadline;
                 Self::env().emit_event(Extend { deadline });
             }
         }
 
-        fn transfer_or_terminate(balance: Balance, account: AccountId) {
-            if let Err(_) = Self::env().transfer(account, balance) {
-                Self::env().terminate_contract(account);
-            }
+        fn transfer(balance: Balance, account: AccountId) {
+            Self::env()
+                .transfer(account, balance)
+                .expect("transfer failed");
             Self::env().emit_event(Transfer { balance, account });
         }
     }
@@ -300,9 +318,9 @@ mod task_auction {
         const BLOCK_DURATION: Timestamp = 5;
 
         #[ink::test]
-        #[should_panic(expected = "attempt to add with overflow")]
-        fn pay_multiplier_overflow() {
-            TaskAuction::new("test desc".into(), 255, AccountId::from([1; 32]), 0, 0);
+        fn pay_multiplier_max() {
+            let task_auction = new_task_auction(256, 255, BLOCK_DURATION, 0);
+            assert_eq!(task_auction.get_current_bid(), 1);
         }
 
         #[ink::test]
@@ -332,9 +350,7 @@ mod task_auction {
         }
 
         #[ink::test]
-        #[should_panic(
-            expected = "Self::env().transferred_balance() * 100 < self.current_bid * 99"
-        )]
+        #[should_panic(expected = "bid must be less than 99% of current bid")]
         fn bid_below_increment() {
             let mut task_auction = new_task_auction(100, 1, BLOCK_DURATION, 0);
             assert_eq!(task_auction.get_current_bid(), 50);
@@ -346,7 +362,7 @@ mod task_auction {
         }
 
         #[ink::test]
-        #[should_panic(expected = "Self::env().transferred_balance() * 2 > self.current_bid")]
+        #[should_panic(expected = "bid must be more than 50% of current bid")]
         fn bid_devalue_reject() {
             let mut task_auction = new_task_auction(100, 1, BLOCK_DURATION, 0);
             assert_eq!(task_auction.get_current_bid(), 50);
@@ -618,11 +634,6 @@ mod task_auction {
         fn on_going_auction() -> TaskAuction {
             let mut task_auction = new_task_auction(1000, 1, BLOCK_DURATION, 0);
             let accounts = default_accounts();
-            // HACK: compensate for extra pay accumulation, due contract self transfer broken in off-chain tests
-            set_balance(
-                contract_id(),
-                get_balance(contract_id()) - task_auction.get_current_bid(),
-            );
             call_payable(400, accounts.charlie, [0xCA, 0xFE, 0xBA, 0xBE], || {
                 task_auction.bid();
                 ()
